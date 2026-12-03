@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using FFXIVClientStructs.Havok.Animation.Rig;
 using FFXIVClientStructs.Havok.Common.Base.Container.Array;
@@ -10,7 +12,14 @@ namespace ThirdPersonActionCamera;
 
 internal static unsafe class PlayerSkeleton
 {
-    private const int CharacterModelScaleOffset = 0x2A4;
+    // API 15 exposes the layout, but ModelScale is internal.
+    private static readonly int? ModelScaleOffset = ResolveModelScaleOffset();
+
+    private static int? ResolveModelScaleOffset()
+    {
+        var field = typeof(CharacterBase).GetField("ModelScale", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        return field?.FieldType == typeof(float) ? field.GetCustomAttribute<FieldOffsetAttribute>()?.Value : null;
+    }
 
     private static CharacterBase* GetModel(GameObject* actor)
     {
@@ -47,7 +56,9 @@ internal static unsafe class PlayerSkeleton
 
     private static bool TryScale(CharacterBase* model, out Vector3 scale)
     {
-        scale = (Vector3)model->Scale * *(float*)((byte*)model + CharacterModelScaleOffset);
+        scale = default;
+        if (ModelScaleOffset is not int offset) return false;
+        scale = (Vector3)model->Scale * *(float*)((byte*)model + offset);
         return Finite(scale) && scale.X is > 0f and <= 4f && scale.Y is > 0f and <= 4f && scale.Z is > 0f and <= 4f;
     }
 

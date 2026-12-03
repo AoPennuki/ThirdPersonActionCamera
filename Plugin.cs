@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Game.Command;
 using Dalamud.Hooking;
@@ -35,6 +36,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private const int ReleaseKey = MouseLookKeys.DefaultKey;
     private const int LeftMouseButton = 0x01;
     private const int RightMouseButton = 0x02;
+    private const uint DragoonJobId = 22;
+    private const uint SkyHighStatusId = 3180;
     private readonly IDalamudPluginInterface pluginInterface;
     private readonly ActionCameraConfiguration configuration;
     private readonly IFramework framework;
@@ -53,6 +56,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly MouseLookDragPatch drag = new();
     private readonly LensZoom lens = new();
     private readonly MinionCamera minionCamera = new();
+    private bool usingNativeSkyHighCamera;
     private bool minionCameraFailed, reportedMinionCamera, followingMinion;
     private Hook<AtkModule.Delegates.HandleInput>? inputHook;
     private Hook<Camera.Delegates.GetCameraInputSource>? cameraHook;
@@ -347,11 +351,15 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private void ApplyCameraDrag(InputManager* manager) =>
         drag.Apply(manager, centerX, centerY, dx, dy, moveForward: MouseForwardHeld);
 
+    private bool IsDragoonSkyHigh(IPlayerCharacter? player) =>
+        client.IsPvP && player is { CurrentHp: > 0 } && player.ClassJob.RowId == DragoonJobId &&
+        player.StatusList.Any(status => status.StatusId == SkyHighStatusId);
+
     private void UpdateLens(Camera* camera)
     {
         try
         {
-            if (camera != null && camera == ActiveCamera())
+            if (camera != null && camera == ActiveCamera() && !IsDragoonSkyHigh(objects.LocalPlayer))
             {
                 AdvanceFraming(camera);
                 lens.Apply(camera, ShoulderFraming.Magnification(aim, aimMagnification));
@@ -391,12 +399,28 @@ public sealed unsafe class Plugin : IDalamudPlugin
             viewHook!.Original(scene);
             return;
         }
-        if (ShoulderFraming.Style == ZoomStyle.Dolly) AdvanceFraming(active);
-        framedCamera = scene;
-        var magnification = ShoulderFraming.Magnification(aim, aimMagnification);
         var player = objects.LocalPlayer;
+        bool nativeSkyHigh = IsDragoonSkyHigh(player);
+        framedCamera = scene;
         byte race = player?.CustomizeData.Race ?? 0;
         var job = configuration.ForJob(player?.ClassJob.RowId ?? 0);
+        if (nativeSkyHigh)
+        {
+            if (!usingNativeSkyHighCamera)
+                log.Information("Third-person action camera yielded to the native Dragoon Sky High camera.");
+            usingNativeSkyHighCamera = true;
+            framedOffset = default;
+            lastFrame = 0;
+            lens.Restore(active);
+            minionCamera.Reset();
+            followingMinion = false;
+            reticle = configuration.ReticlePosition(race, float.NaN, job);
+            viewHook!.Original(scene);
+            return;
+        }
+        usingNativeSkyHighCamera = false;
+        if (ShoulderFraming.Style == ZoomStyle.Dolly) AdvanceFraming(active);
+        var magnification = ShoulderFraming.Magnification(aim, aimMagnification);
         var elevation = ShoulderFraming.AimElevation(configuration.PitchFor(race) + job.PitchDegrees);
         framedOffset = ShoulderFraming.Offsets(scene->Position, scene->LookAtVector, blendedShoulder,
             magnification, ShoulderFraming.Style, elevation);
@@ -811,7 +835,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         try
         {
             if (camera != null && configuration.DynamicCameraEnabled && configuration.ShoulderMotionStrength > 0f &&
-                !minionCameraFailed && objects.LocalPlayer is { } player)
+                !minionCameraFailed && objects.LocalPlayer is { } player && !IsDragoonSkyHigh(player))
                 minionCamera.Update((GameObject*)player.Address, player.CustomizeData.Race == ShoulderFraming.LalafellRace);
             else
                 minionCamera.Dispose();
@@ -836,6 +860,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         lensCamera = null;
         framedCamera = null;
         framedOffset = default;
+        usingNativeSkyHighCamera = false;
         minionCamera.Reset();
         followingMinion = false;
         reticle = new Vector2(.5f, .5f);
